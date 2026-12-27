@@ -1,0 +1,474 @@
+generator client {
+  provider        = "prisma-client"
+  output          = "../src/generated/prisma"
+  previewFeatures = ["partialIndexes"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────── Enums ─────────────────────────────
+
+enum OperationalStatus {
+  OPERATIONAL
+  PARTIAL
+  MAINTENANCE
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  MANAGEMENT
+  FACTORY_MANAGER
+  PRODUCTION_SUPERVISOR
+  QUALITY_MANAGER
+  INVENTORY_MANAGER
+}
+
+/// FULL_DAY and the three shifts are mutually exclusive for a product on a day; the
+/// exclusion constraint "ProductionRecord_shift_overlap" enforces that.
+enum Shift {
+  FULL_DAY
+  MORNING
+  AFTERNOON
+  NIGHT
+}
+
+/// A DAILY target replaces that day's share of the MONTHLY one.
+enum TargetPeriod {
+  DAILY
+  MONTHLY
+}
+
+enum EquipmentStatus {
+  RUNNING
+  PARTIAL
+  BREAKDOWN
+  MAINTENANCE
+}
+
+enum DowntimeReason {
+  BREAKDOWN
+  CHANGEOVER
+  PLANNED_MAINTENANCE
+  MATERIAL_SHORTAGE
+  LABOUR_SHORTAGE
+  POWER_OUTAGE
+  OTHER
+}
+
+enum DispatchStatus {
+  PENDING
+  DISPATCHED
+  DELIVERED
+}
+
+enum RejectionReason {
+  SOLDERING
+  COMPONENT_FAILURE
+  DIMENSIONAL
+  COSMETIC
+  FUNCTIONAL_TEST
+  PACKAGING
+  OTHER
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  CORRECT
+  VOID
+  ACKNOWLEDGE
+  RESOLVE
+}
+
+enum AuditEntity {
+  PRODUCTION
+  EQUIPMENT
+  DELIVERY
+  QUALITY
+  INVENTORY
+  TARGET
+  ALERT
+  THRESHOLD
+  USER
+}
+
+enum DeliveryStatus {
+  PENDING
+  ON_TIME
+  LATE
+}
+
+enum MetricType {
+  PRODUCTION_ACHIEVEMENT
+  EQUIPMENT_UTILIZATION
+  ON_TIME_DELIVERY
+  FIRST_PASS_YIELD
+  INVENTORY_DAYS
+}
+
+/// Every metric that has thresholds, plus missing data, which is not a performance problem.
+enum AlertType {
+  PRODUCTION_ACHIEVEMENT
+  EQUIPMENT_UTILIZATION
+  ON_TIME_DELIVERY
+  FIRST_PASS_YIELD
+  INVENTORY_DAYS
+  MISSING_SUBMISSION
+}
+
+enum AlertSeverity {
+  WARNING
+  CRITICAL
+}
+
+enum AlertStatus {
+  ACTIVE
+  ACKNOWLEDGED
+  RESOLVED
+}
+
+enum ReportingPeriodType {
+  DAILY
+  WEEKLY
+  MONTHLY
+  CUSTOM
+}
+
+// ───────────────────────── Master data ───────────────────────────
+
+model Factory {
+  id                String            @id @default(cuid())
+  code              String            @unique // FAC-01 … FAC-11
+  name              String
+  location          String
+  managerName       String
+  managerEmail      String
+  /// Maximum units the plant can build in a month.
+  monthlyCapacity   Int
+  productionLines   Int
+  activeMachines    Int
+  operationalStatus OperationalStatus @default(OPERATIONAL)
+  commissionedOn    DateTime          @db.Date
+  createdAt         DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime          @updatedAt @db.Timestamptz(3)
+
+  productionRecords ProductionRecord[]
+  productionTargets ProductionTarget[]
+  equipmentRecords  EquipmentRecord[]
+  deliveryRecords   DeliveryRecord[]
+  qualityRecords    QualityRecord[]
+  inventoryRecords  InventoryRecord[]
+  alerts            Alert[]
+  users             UserFactory[]
+  auditLogs         AuditLog[]
+}
+
+model Product {
+  id                String   @id @default(cuid())
+  sku               String   @unique
+  name              String
+  category          String
+  /// Manufacturing cost per unit, in INR. Drives inventory value and COGS.
+  unitCost          Decimal  @db.Decimal(12, 2)
+  /// Ideal machine minutes needed to build one unit.
+  idealCycleMinutes Decimal  @db.Decimal(8, 2)
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime @updatedAt @db.Timestamptz(3)
+
+  productionRecords ProductionRecord[]
+  productionTargets ProductionTarget[]
+  qualityRecords    QualityRecord[]
+  inventoryRecords  InventoryRecord[]
+}
+
+// ─────────────────────── Operational facts ───────────────────────
+// Calendar days are stored as DATE (no time, no zone); see src/lib/date-filters.ts.
+
+model ProductionRecord {
+  id                String   @id @default(cuid())
+  factoryId         String
+  productId         String
+  productionDate    DateTime @db.Date
+  shift             Shift    @default(FULL_DAY)
+  /// Target for the day or shift when the record was last saved.
+  plannedQuantity   Int
+  actualQuantity    Int
+  defectiveQuantity Int      @default(0)
+  remarks           String?
+  /// Raised by one on every correction; a stale version is rejected.
+  version           Int      @default(1)
+  submittedById     String?
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime @updatedAt @db.Timestamptz(3)
+
+  factory     Factory @relation(fields: [factoryId], references: [id], onDelete: Cascade)
+  submittedBy User?   @relation(fields: [submittedById], references: [id], onDelete: Restrict)
+  product     Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@unique([factoryId, productId, productionDate, shift])
+  @@index([productionDate, factoryId])
+  @@index([productId, productionDate])
+}
+
+model ProductionTarget {
+  id             String       @id @default(cuid())
+  factoryId      String
+  productId      String
+  targetPeriod   TargetPeriod
+  /// First and last day covered: a calendar month, or the same day twice.
+  startDate      DateTime     @db.Date
+  endDate        DateTime     @db.Date
+  targetQuantity Int
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime     @updatedAt @db.Timestamptz(3)
+
+  factory Factory @relation(fields: [factoryId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@unique([factoryId, productId, targetPeriod, startDate])
+  @@index([targetPeriod, startDate, endDate])
+}
+
+model EquipmentRecord {
+  id                  String          @id @default(cuid())
+  factoryId           String
+  recordDate          DateTime        @db.Date
+  availableMinutes    Int
+  operatingMinutes    Int
+  /// These three are derived from the day's production records.
+  /// Σ(ideal cycle time × units) for the day, in machine minutes.
+  idealProductionTime Decimal         @db.Decimal(14, 2)
+  totalUnits          Int
+  goodUnits           Int
+  downtimeMinutes     Int
+  downtimeReason      DowntimeReason?
+  equipmentStatus     EquipmentStatus @default(RUNNING)
+  remarks             String?
+  /// Raised by one on every correction; a stale version is rejected.
+  version             Int             @default(1)
+  submittedById       String?
+  createdAt           DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime        @updatedAt @db.Timestamptz(3)
+
+  factory     Factory @relation(fields: [factoryId], references: [id], onDelete: Cascade)
+  submittedBy User?   @relation(fields: [submittedById], references: [id], onDelete: Restrict)
+
+  @@unique([factoryId, recordDate])
+  @@index([recordDate])
+}
+
+model DeliveryRecord {
+  id                   String         @id @default(cuid())
+  factoryId            String
+  orderId              String         @unique
+  customerName         String
+  orderDate            DateTime       @db.Date
+  expectedDeliveryDate DateTime       @db.Date
+  actualDeliveryDate   DateTime?      @db.Date
+  /// Derived: compares the actual with the expected date.
+  deliveryStatus       DeliveryStatus @default(PENDING)
+  orderedQuantity      Int
+  dispatchStatus       DispatchStatus @default(PENDING)
+  remarks              String?
+  /// Raised by one on every correction; a stale version is rejected.
+  version              Int            @default(1)
+  submittedById        String?
+  createdAt            DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime       @updatedAt @db.Timestamptz(3)
+
+  factory     Factory @relation(fields: [factoryId], references: [id], onDelete: Cascade)
+  submittedBy User?   @relation(fields: [submittedById], references: [id], onDelete: Restrict)
+
+  @@index([factoryId, actualDeliveryDate])
+  @@index([actualDeliveryDate])
+  @@index([deliveryStatus, expectedDeliveryDate])
+}
+
+model QualityRecord {
+  id               String            @id @default(cuid())
+  factoryId        String
+  productId        String
+  inspectionDate   DateTime          @db.Date
+  totalInspected   Int
+  passedFirstTime  Int
+  defectiveUnits   Int
+  reworkedUnits    Int
+  rejectionReasons RejectionReason[]
+  remarks          String?
+  /// Raised by one on every correction; a stale version is rejected.
+  version          Int               @default(1)
+  submittedById    String?
+  createdAt        DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime          @updatedAt @db.Timestamptz(3)
+
+  factory     Factory @relation(fields: [factoryId], references: [id], onDelete: Cascade)
+  submittedBy User?   @relation(fields: [submittedById], references: [id], onDelete: Restrict)
+  product     Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@unique([factoryId, productId, inspectionDate])
+  @@index([inspectionDate, factoryId])
+}
+
+model InventoryRecord {
+  id               String   @id @default(cuid())
+  factoryId        String
+  productId        String
+  snapshotDate     DateTime @db.Date
+  openingQuantity  Int
+  receivedQuantity Int
+  issuedQuantity   Int
+  damagedQuantity  Int      @default(0)
+  /// opening + received − issued − damaged
+  closingQuantity  Int
+  /// closingQuantity × product unit cost, in INR.
+  inventoryValue   Decimal  @db.Decimal(16, 2)
+  remarks          String?
+  /// Raised by one on every correction; a stale version is rejected.
+  version          Int      @default(1)
+  submittedById    String?
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime @updatedAt @db.Timestamptz(3)
+
+  factory     Factory @relation(fields: [factoryId], references: [id], onDelete: Cascade)
+  submittedBy User?   @relation(fields: [submittedById], references: [id], onDelete: Restrict)
+  product     Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@unique([factoryId, productId, snapshotDate])
+  @@index([snapshotDate, factoryId])
+}
+
+// ──────────────────────────── Alerting ───────────────────────────
+
+/// Configurable target and alert thresholds, one row per metric.
+model MetricThreshold {
+  id                String     @id @default(cuid())
+  metricType        MetricType @unique
+  /// Goal shown on KPI cards.
+  targetValue       Decimal    @db.Decimal(8, 2)
+  /// Healthy up to and including this value; beyond it the metric is in warning.
+  warningThreshold  Decimal    @db.Decimal(8, 2)
+  /// Beyond this value the metric is critical.
+  criticalThreshold Decimal    @db.Decimal(8, 2)
+  updatedAt         DateTime   @updatedAt @db.Timestamptz(3)
+}
+
+model Alert {
+  id                   String              @id @default(cuid())
+  factoryId            String
+  metricType           AlertType
+  severity             AlertSeverity
+  title                String
+  description          String
+  recommendation       String
+  periodType           ReportingPeriodType
+  reportingPeriodStart DateTime            @db.Date
+  reportingPeriodEnd   DateTime            @db.Date
+  /// Last day of data included in the evaluation (equals period end once the period closes).
+  evaluatedThrough     DateTime            @db.Date
+  /// Measured value: %, days, or records received for MISSING_SUBMISSION.
+  metricValue          Decimal             @db.Decimal(10, 2)
+  /// Threshold that was breached.
+  thresholdValue       Decimal             @db.Decimal(10, 2)
+  /// Production alerts only: expected units to date, actual, shortfall, and full-period target.
+  targetQuantity       Int?
+  actualQuantity       Int?
+  shortfallQuantity    Int?
+  fullPeriodTarget     Int?
+  status               AlertStatus         @default(ACTIVE)
+  isRead               Boolean             @default(false)
+  acknowledgedAt       DateTime?           @db.Timestamptz(3)
+  acknowledgedById     String?
+  resolvedAt           DateTime?           @db.Timestamptz(3)
+  /// Null while open, or when the engine resolved the alert because the metric recovered.
+  resolvedById         String?
+  createdAt            DateTime            @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime            @updatedAt @db.Timestamptz(3)
+
+  factory        Factory @relation(fields: [factoryId], references: [id], onDelete: Cascade)
+  acknowledgedBy User?   @relation("AlertAcknowledgedBy", fields: [acknowledgedById], references: [id], onDelete: SetNull)
+  resolvedBy     User?   @relation("AlertResolvedBy", fields: [resolvedById], references: [id], onDelete: SetNull)
+
+  // At most one open alert per factory, metric and reporting period, enforced by PostgreSQL.
+  @@unique([factoryId, metricType, reportingPeriodStart, reportingPeriodEnd], map: "Alert_open_unique", where: raw("status <> 'RESOLVED'"))
+  @@index([reportingPeriodStart, reportingPeriodEnd])
+  @@index([factoryId, status])
+  @@index([status, severity])
+}
+
+// ─────────────────────── Users and access ────────────────────────
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String
+  /// Job title, for display only. Access follows `role`.
+  title        String
+  role         UserRole
+  /// scrypt, see src/lib/password.ts
+  passwordHash String
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime? @db.Timestamptz(3)
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime  @updatedAt @db.Timestamptz(3)
+
+  sessions           Session[]
+  factories          UserFactory[]
+  auditLogs          AuditLog[]
+  productionRecords  ProductionRecord[]
+  equipmentRecords   EquipmentRecord[]
+  deliveryRecords    DeliveryRecord[]
+  qualityRecords     QualityRecord[]
+  inventoryRecords   InventoryRecord[]
+  acknowledgedAlerts Alert[]            @relation("AlertAcknowledgedBy")
+  resolvedAlerts     Alert[]            @relation("AlertResolvedBy")
+}
+
+/// Factories a factory user may work on. Management roles need no rows here.
+model UserFactory {
+  userId    String
+  factoryId String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  factory Factory @relation(fields: [factoryId], references: [id], onDelete: Cascade)
+
+  @@id([userId, factoryId])
+  @@index([factoryId])
+}
+
+model Session {
+  /// SHA-256 of the cookie token, so a database leak does not expose live sessions.
+  tokenHash String   @id
+  userId    String
+  expiresAt DateTime @db.Timestamptz(3)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+/// Append-only: a database trigger rejects updates and deletes.
+model AuditLog {
+  id             String      @id @default(cuid())
+  userId         String?
+  factoryId      String?
+  entityType     AuditEntity
+  entityId       String
+  action         AuditAction
+  previousValues Json?
+  newValues      Json?
+  reason         String?
+  createdAt      DateTime    @default(now()) @db.Timestamptz(3)
+
+  user    User?    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  factory Factory? @relation(fields: [factoryId], references: [id], onDelete: Restrict)
+
+  @@index([entityType, entityId])
+  @@index([factoryId, createdAt])
+  @@index([createdAt])
+  @@map("audit_logs")
+}

@@ -1,0 +1,24 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: nmi-dynamic-postgres
+    restart: unless-stopped
+    # Use Docker's default bridge so no extra project network is needed.
+    network_mode: bridge
+    environment:
+      POSTGRES_USER: nmi
+      POSTGRES_PASSWORD: nmi_password
+      POSTGRES_DB: nexora_dynamic
+    ports:
+      # 5434 on the host: the static dashboard project already uses 5433.
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - nmi-dynamic-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nmi -d nexora_dynamic"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  nmi-dynamic-pgdata:
